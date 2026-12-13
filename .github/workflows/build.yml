@@ -1,0 +1,211 @@
+name: Build Pomodoro APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source and build
+        run: |
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.pomo.dial">
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-feature android:name="android.hardware.type.watch" android:required="false"/>
+            <application android:label="Pomodoro" android:icon="@android:drawable/ic_lock_idle_alarm" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <meta-data android:name="com.google.android.wearable.standalone" android:value="true"/>
+              <activity android:name=".Main" android:exported="true" android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".Main$Ring"/>
+            </application>
+          </manifest>
+          EOF
+          cat > Main.java <<'EOF'
+          package io.pomo.dial;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.media.AudioAttributes;
+          import android.media.RingtoneManager;
+          import android.os.*;
+          import android.view.*;
+
+          public class Main extends Activity {
+            static final int[] MIN = {25, 5, 15};
+            static final String[] NAME = {"Focus", "Short break", "Long break"};
+            static final int[] COLOR = {0xFFFF5A47, 0xFF5CC97B, 0xFF5AB0FF};
+            final Handler handler = new Handler(Looper.getMainLooper());
+            Dial dial;
+
+            static SharedPreferences prefs(Context c) { return c.getSharedPreferences("t", 0); }
+            static long full(int phase) { return MIN[phase] * 60000L; }
+
+            static long left(Context c) {
+              SharedPreferences s = prefs(c);
+              if (s.getBoolean("run", false)) return Math.max(0, s.getLong("end", 0) - System.currentTimeMillis());
+              return s.getLong("left", full(s.getInt("phase", 0)));
+            }
+
+            static PendingIntent ring(Context c) {
+              return PendingIntent.getBroadcast(c, 0, new Intent(c, Ring.class), PendingIntent.FLAG_IMMUTABLE);
+            }
+
+            static PendingIntent open(Context c) {
+              return PendingIntent.getActivity(c, 0, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE);
+            }
+
+            static void set(Context c, int phase, int done) {
+              c.getSystemService(AlarmManager.class).cancel(ring(c));
+              prefs(c).edit().putInt("phase", phase).putInt("done", done)
+                  .putBoolean("run", false).putLong("left", full(phase)).apply();
+            }
+
+            static void next(Context c) {
+              int phase = prefs(c).getInt("phase", 0), done = prefs(c).getInt("done", 0);
+              if (phase == 0) { done++; phase = done % 4 == 0 ? 2 : 1; } else phase = 0;
+              set(c, phase, done);
+            }
+
+            static synchronized void complete(Context c) {
+              if (!prefs(c).getBoolean("run", false) || left(c) > 500) return;
+              next(c);
+              NotificationManager n = c.getSystemService(NotificationManager.class);
+              NotificationChannel ch = new NotificationChannel("end", "Timer finished", NotificationManager.IMPORTANCE_HIGH);
+              ch.enableVibration(true);
+              ch.setVibrationPattern(new long[]{0, 500, 200, 500, 200, 500});
+              ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                  new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
+              n.createNotificationChannel(ch);
+              n.notify(1, new Notification.Builder(c, "end")
+                  .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                  .setContentTitle("Time's up. Next: " + NAME[prefs(c).getInt("phase", 0)])
+                  .setContentIntent(open(c)).setAutoCancel(true).build());
+            }
+
+            void toggle() {
+              SharedPreferences s = prefs(this);
+              AlarmManager am = getSystemService(AlarmManager.class);
+              if (s.getBoolean("run", false)) {
+                s.edit().putLong("left", left(this)).putBoolean("run", false).apply();
+                am.cancel(ring(this));
+              } else {
+                long end = System.currentTimeMillis() + left(this);
+                s.edit().putLong("end", end).putBoolean("run", true).apply();
+                am.setAlarmClock(new AlarmManager.AlarmClockInfo(end, open(this)), ring(this));
+                getSystemService(NotificationManager.class).cancel(1);
+              }
+            }
+
+            void reset() {
+              int phase = prefs(this).getInt("phase", 0);
+              // Reset on an untouched timer restarts the whole cycle
+              if (!prefs(this).getBoolean("run", false) && left(this) == full(phase)) set(this, 0, 0);
+              else set(this, phase, prefs(this).getInt("done", 0));
+            }
+
+            final Runnable tick = new Runnable() {
+              public void run() {
+                complete(Main.this);
+                dial.invalidate();
+                handler.postDelayed(this, 250);
+              }
+            };
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              dial = new Dial(this);
+              setContentView(dial);
+              if (Build.VERSION.SDK_INT >= 33)
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            @Override protected void onResume() { super.onResume(); handler.post(tick); }
+            @Override protected void onPause() { super.onPause(); handler.removeCallbacks(tick); }
+
+            class Dial extends View {
+              final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              float cx, cy, r, downX, downY;
+
+              Dial(Context c) { super(c); }
+
+              void text(Canvas g, String s, float x, float y, float size, int color) {
+                paint.setTextSize(r * size);
+                paint.setColor(color);
+                paint.setTextAlign(Paint.Align.CENTER);
+                g.drawText(s, cx + r * x, cy + r * y, paint);
+              }
+
+              @Override protected void onDraw(Canvas g) {
+                int phase = prefs(Main.this).getInt("phase", 0), done = prefs(Main.this).getInt("done", 0);
+                long ms = left(Main.this);
+                boolean run = prefs(Main.this).getBoolean("run", false);
+                cx = getWidth() / 2f;
+                cy = getHeight() / 2f;
+                r = Math.min(cx, cy) * 0.95f;
+                g.drawColor(Color.BLACK);
+                paint.setStrokeWidth(r * 0.035f);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                int lit = (int) Math.ceil(60.0 * ms / full(phase));
+                for (int i = 0; i < 60; i++) {
+                  double a = Math.PI * 2 * i / 60 - Math.PI / 2;
+                  float x = (float) Math.cos(a) * r, y = (float) Math.sin(a) * r;
+                  float in = i % 5 == 0 ? 0.84f : 0.89f;
+                  paint.setColor(i < lit ? COLOR[phase] : 0xFF2A2A2E);
+                  g.drawLine(cx + x * in, cy + y * in, cx + x, cy + y, paint);
+                }
+                int filled = phase == 2 ? 4 : done % 4;
+                for (int i = 0; i < 4; i++) {
+                  paint.setColor(i < filled ? COLOR[0] : 0xFF45454A);
+                  g.drawCircle(cx + r * (i - 1.5f) * 0.14f, cy - r * 0.5f, r * 0.04f, paint);
+                }
+                long sec = (ms + 999) / 1000;
+                text(g, run ? "Tap to pause" : "Tap to start", 0, -0.27f, 0.11f, 0xFF9A9AA0);
+                paint.setFakeBoldText(true);
+                text(g, String.format("%02d:%02d", sec / 60, sec % 60), 0, 0.12f, 0.45f, Color.WHITE);
+                paint.setFakeBoldText(false);
+                text(g, NAME[phase], 0, 0.32f, 0.14f, COLOR[phase]);
+                text(g, "Reset", -0.28f, 0.63f, 0.14f, Color.WHITE);
+                text(g, "Skip", 0.28f, 0.63f, 0.14f, Color.WHITE);
+              }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                  downX = e.getX();
+                  downY = e.getY();
+                } else if (e.getAction() == MotionEvent.ACTION_UP
+                    && Math.hypot(e.getX() - downX, e.getY() - downY) < r * 0.15f) {
+                  if (e.getY() > cy + r * 0.42f) {
+                    if (e.getX() < cx) reset(); else next(Main.this);
+                  } else toggle();
+                  invalidate();
+                }
+                return true;
+              }
+            }
+
+            public static class Ring extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) { complete(c); }
+            }
+          }
+          EOF
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
+          $BT/aapt2 link -I $JAR --manifest AndroidManifest.xml --min-sdk-version 30 --target-sdk-version 34 --version-code 1 --version-name 1.0 -o base.apk
+          javac -source 8 -target 8 -classpath $JAR -d out Main.java
+          $BT/d8 --lib $JAR --min-api 30 --output . out/io/pomo/dial/*.class
+          zip -j base.apk classes.dex
+          $BT/zipalign -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore key.jks -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Pomodoro
+          $BT/apksigner sign --ks key.jks --ks-pass pass:android --out Pomodoro.apk aligned.apk
+      - name: Publish download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v$GITHUB_RUN_NUMBER Pomodoro.apk --repo $GITHUB_REPOSITORY --title "Pomodoro $GITHUB_RUN_NUMBER"
